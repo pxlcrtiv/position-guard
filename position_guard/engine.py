@@ -12,7 +12,7 @@ from .alerts import AlertWriter
 from .client import OFFLINE_TRANSPORT, AaveV3Client, CompoundV3Client, PriceClient
 from .health import aave_v3_health_factor, compound_v3_health_factor, margin_left_usd
 from .models import Position
-from .state import Level, classify, is_downgrade, is_upgrade
+from .state import Level, classify, is_downgrade
 from .storage import Storage, alert_dedupe_key
 from .telegram import TelegramSender
 
@@ -36,6 +36,9 @@ class Monitor:
         self.storage = Storage(self.db_path)
         self.writer = AlertWriter(backend=alert_backend)
         self.telegram = TelegramSender()
+        # Last level seen per address by handle_tick, for this Monitor's
+        # lifetime. A new Monitor restarts the first-sighting policy.
+        self._tick_levels: dict[str, Level] = {}
 
     # -- clients -------------------------------------------------------------
 
@@ -100,38 +103,55 @@ class Monitor:
         )
         return snapshot
 
-    # -- watch plumbing ------------------------------------------------------
+    # -- alert recording + watch plumbing ------------------------------------
+    # Monitor owns the alert policy end to end: when an alert fires, its
+    # dedupe key, recording it, and the Telegram send. Callers render the
+    # snapshot and the returned alert message only.
+
+    def _record_alert(self, snap: dict) -> bool:
+        """Persist snap's alert under its dedupe key. False when an alert
+        for this address/protocol/level already fired in the bucket."""
+        return self.storage.save_alert(
+            snap["address"], snap["protocol"], snap["state"], snap["alert"]["message"],
+            alert_dedupe_key(snap["address"], snap["protocol"], snap["state"]),
+        )
+
+    def check_once(self, address: str) -> dict:
+        """One-shot check: snapshot, then record its alert (deduped).
+        Used by `check` and `demo`, which always record — even HEALTHY."""
+        snap = self.snapshot(address)
+        self._record_alert(snap)
+        return snap
 
     def handle_tick(
         self,
         address: str,
-        previous: Level | None,
         telegram: bool = False,
         notify_all: bool = False,
-    ) -> tuple[dict, Level | None, str | None]:
-        """One watch tick. Returns (snapshot, previous_level, alert_message).
+    ) -> tuple[dict, str | None]:
+        """One watch tick. Returns (snapshot, alert_message | None).
         Alerting policy: first sighting in a risk state, any downgrade, and
-        (with notify_all) every change — duplicates are additionally blocked
-        by the storage dedupe key."""
+        (with notify_all) every later change — duplicates are additionally
+        blocked by the storage dedupe key. The previous level is tracked
+        here per address, updated on every tick."""
         snap = self.snapshot(address)
         level = Level(snap["state"])
+        previous = self._tick_levels.get(snap["address"])
+        self._tick_levels[snap["address"]] = level
         msg: str = snap["alert"]["message"]
 
         alert_msg: str | None = None
-        changed = previous is None or is_downgrade(previous, level) or (
-            notify_all and (is_upgrade(previous, level) or previous != level)
+        changed = is_downgrade(previous, level) or (
+            notify_all and previous is not None and previous != level
         )
-        if changed and self.storage.save_alert(
-            address, snap["protocol"], level.value, msg,
-            alert_dedupe_key(address, snap["protocol"], level.value),
-        ):
+        if changed and self._record_alert(snap):
             alert_msg = msg
             if telegram:
                 if self.telegram.enabled:
                     self.telegram.send(alert_msg)
                 else:
                     alert_msg = alert_msg + "\n(Telegram skipped: TELEGRAM_BOT_TOKEN not set)"
-        return snap, previous, alert_msg
+        return snap, alert_msg
 
 
 def demo_address() -> str:

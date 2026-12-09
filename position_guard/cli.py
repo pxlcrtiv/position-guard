@@ -23,7 +23,7 @@ from . import DEMO_ADDRESS, PROTOCOL_AAVE_V3, SUPPORTED_PROTOCOLS, __version__
 from .engine import Monitor
 from .preview import render_preview
 from .scheduler import WatchLoop
-from .storage import Storage, alert_dedupe_key
+from .storage import Storage
 
 console = Console()
 err_console = Console(stderr=True)
@@ -124,11 +124,7 @@ def main() -> None:
 def check(address: str, protocol: str, db: str, json_out: bool, offline: bool) -> None:
     """Fetch one position and print its health factor + alert."""
     monitor = Monitor(db, protocol=protocol, live=not offline)
-    snap = monitor.snapshot(address)
-    monitor.storage.save_alert(
-        address, snap["protocol"], snap["state"], snap["alert"]["message"],
-        alert_dedupe_key(address, snap["protocol"], snap["state"]),
-    )
+    snap = monitor.check_once(address)
     if json_out:
         # plain print, not rich: rich markup would un-escape \n inside the JSON
         print(json.dumps(snap, indent=2))
@@ -158,13 +154,9 @@ def watch(
 ) -> None:
     """Poll a position on an interval and alert on state changes."""
     monitor = Monitor(db, protocol=protocol, live=not offline)
-    from .state import Level
-
-    prev: Level | None = None
 
     def tick(n: int) -> bool:
-        nonlocal prev
-        snap, prev, alert = monitor.handle_tick(address, prev, telegram=telegram, notify_all=notify_all)
+        snap, alert = monitor.handle_tick(address, telegram=telegram, notify_all=notify_all)
         _print_snapshot(snap, show_alert=alert is not None)
         if alert:
             console.print(f"[bold cyan]▶ tick {n} alert[/bold cyan] {alert}")
@@ -191,11 +183,7 @@ def demo(protocol: str, db: str, out: str, serve: bool, port: int, no_browser: b
     alert, and writes a standalone HTML preview page.
     """
     monitor = Monitor(db, protocol=protocol, live=False)
-    snap = monitor.snapshot(DEMO_ADDRESS)
-    monitor.storage.save_alert(
-        DEMO_ADDRESS, snap["protocol"], snap["state"], snap["alert"]["message"],
-        alert_dedupe_key(DEMO_ADDRESS, snap["protocol"], snap["state"]),
-    )
+    snap = monitor.check_once(DEMO_ADDRESS)
     monitor.storage.close()
 
     console.rule("[bold]position-guard demo[/bold]")

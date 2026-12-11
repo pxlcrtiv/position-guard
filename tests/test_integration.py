@@ -12,7 +12,6 @@ from position_guard import DEMO_ADDRESS
 from position_guard.cli import main
 from position_guard.engine import Monitor
 from position_guard.scheduler import WatchLoop
-from position_guard.state import Level
 
 
 def test_monitor_demo_snapshot_golden(tmp_db):
@@ -35,16 +34,67 @@ def test_monitor_demo_snapshot_golden(tmp_db):
 
 def test_handle_tick_fires_once_per_state_and_bucket(tmp_db):
     monitor = Monitor(tmp_db, live=False)
-    _, _, alert = monitor.handle_tick(DEMO_ADDRESS, None)
+    _, alert = monitor.handle_tick(DEMO_ADDRESS)
     assert alert is not None
     assert "1.12 HF" in alert
-    # same state, same dedupe bucket -> silent
-    _, _, alert2 = monitor.handle_tick(DEMO_ADDRESS, Level.CRITICAL)
+    # same state, same dedupe bucket -> silent (Monitor tracked the level)
+    _, alert2 = monitor.handle_tick(DEMO_ADDRESS)
     assert alert2 is None
-    # unchanged state with notify_all -> still silent (dedupe + no downgrade)
-    snap3, _, alert3 = monitor.handle_tick(DEMO_ADDRESS, Level.CRITICAL, notify_all=True)
+    # unchanged state with notify_all -> still silent (dedupe + no change)
+    snap3, alert3 = monitor.handle_tick(DEMO_ADDRESS, notify_all=True)
     assert snap3["state"] == "critical"
     assert alert3 is None
+    monitor.storage.close()
+
+
+def test_handle_tick_tracks_transitions_itself(tmp_db, monkeypatch):
+    """Regression: the previous level used to be threaded by the caller and
+    returned unchanged, so watch prev stayed None forever and only dedupe
+    masked it. Drive a state sequence through handle_tick alone — with
+    dedupe bypassed, only Monitor's own tracked level can explain alerts."""
+    monitor = Monitor(tmp_db, live=False)
+    states = iter(["healthy", "critical", "healthy", "critical", "healthy"])
+
+    def fake_snapshot(address):
+        state = next(states)
+        return {
+            "address": address.lower(),
+            "protocol": "aave-v3",
+            "state": state,
+            "alert": {"message": f"{state} msg"},
+        }
+
+    recorded = []
+
+    def fake_save_alert(*args):
+        recorded.append(args)
+        return True  # bypass the dedupe bucket: policy alone decides
+
+    monkeypatch.setattr(monitor, "snapshot", fake_snapshot)
+    monkeypatch.setattr(monitor.storage, "save_alert", fake_save_alert)
+
+    # first sighting healthy -> silent; downgrade -> fires
+    assert monitor.handle_tick(DEMO_ADDRESS)[1] is None
+    assert monitor.handle_tick(DEMO_ADDRESS)[1] == "critical msg"
+    # upgrade -> silent by default...
+    assert monitor.handle_tick(DEMO_ADDRESS)[1] is None
+    # ...so the next downgrade fires again (prev really moved to healthy)
+    assert monitor.handle_tick(DEMO_ADDRESS)[1] == "critical msg"
+    # upgrade fires only with notify_all
+    assert monitor.handle_tick(DEMO_ADDRESS, notify_all=True)[1] == "healthy msg"
+    assert len(recorded) == 3
+    monitor.storage.close()
+
+
+def test_check_once_records_alert_once_per_bucket(tmp_db):
+    monitor = Monitor(tmp_db, live=False)
+    snap = monitor.check_once(DEMO_ADDRESS)
+    assert snap["state"] == "critical"
+    rows = monitor.storage.history(DEMO_ADDRESS)
+    assert len(rows) == 1 and rows[0]["level"] == "critical"
+    # repeat one-shot check in the same bucket -> dedupe keeps one row
+    monitor.check_once(DEMO_ADDRESS)
+    assert len(monitor.storage.history(DEMO_ADDRESS)) == 1
     monitor.storage.close()
 
 

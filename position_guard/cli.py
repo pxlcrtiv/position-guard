@@ -186,9 +186,14 @@ def demo(protocol: str, db: str, out: str, serve: bool, port: int, no_browser: b
     snap = monitor.check_once(DEMO_ADDRESS)
     monitor.storage.close()
 
+    # Write the preview BEFORE printing anything. When stdout is a pipe whose
+    # reader exits early (`... | grep -q <match>`), rich converts the resulting
+    # BrokenPipeError into SystemExit(1) mid-print — so printing first would
+    # abort the command before the --out file ever exists.
+    out_path = render_preview(snap, out)
+
     console.rule("[bold]position-guard demo[/bold]")
     _print_snapshot(snap)
-    out_path = render_preview(snap, out)
     console.print(f"\n[bold green]✓[/bold green] web preview written: [cyan]{out_path}[/cyan]")
 
     if serve:

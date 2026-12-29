@@ -1,6 +1,7 @@
-"""Monitor engine — wires clients, prices, health math, state machine, alert
-writer, storage, and (optionally) Telegram into one snapshot() call used by
-both `check` and `watch`."""
+"""Monitor engine — wires the protocol adapter, health math, state machine,
+alert writer, storage, and (optionally) Telegram into one snapshot() call
+used by both `check` and `watch`. Protocol-specific wiring (clients, prices,
+health math) lives behind the adapters in `protocols`."""
 
 from __future__ import annotations
 
@@ -9,17 +10,12 @@ from pathlib import Path
 
 from . import DEMO_ADDRESS, PROTOCOL_AAVE_V3
 from .alerts import AlertWriter
-from .client import OFFLINE_TRANSPORT, AaveV3Client, CompoundV3Client, PriceClient
-from .health import aave_v3_health_factor, compound_v3_health_factor, margin_left_usd
+from .health import margin_left_usd
 from .models import Position
+from .protocols import adapter_for
 from .state import Level, classify, is_downgrade
 from .storage import Storage, alert_dedupe_key
 from .telegram import TelegramSender
-
-# Unreachable endpoint used to force the fixture path deterministically
-# (connection refused on localhost:1, instant, offline). The public endpoints
-# are the defaults for live mode.
-_CLOSED = "http://127.0.0.1:1"
 
 
 class Monitor:
@@ -36,25 +32,12 @@ class Monitor:
         self.storage = Storage(self.db_path)
         self.writer = AlertWriter(backend=alert_backend)
         self.telegram = TelegramSender()
+        # The protocol adapter owns client construction, prices, and health
+        # math — Monitor only ever asks it for a position and its HF.
+        self._adapter = adapter_for(protocol)
         # Last level seen per address by handle_tick, for this Monitor's
         # lifetime. A new Monitor restarts the first-sighting policy.
         self._tick_levels: dict[str, Level] = {}
-
-    # -- clients -------------------------------------------------------------
-
-    def _subgraph(self) -> AaveV3Client | CompoundV3Client:
-        if self.protocol == PROTOCOL_AAVE_V3:
-            if self.live:
-                return AaveV3Client()
-            return AaveV3Client(endpoint=_CLOSED, silent_fallback=True)  # instant refusal -> fixture
-        if self.live:
-            return CompoundV3Client()
-        return CompoundV3Client(endpoint=_CLOSED, silent_fallback=True)
-
-    def _prices(self) -> PriceClient:
-        if self.live:
-            return PriceClient()
-        return PriceClient(transport=OFFLINE_TRANSPORT)  # force bundled prices too
 
     # -- one snapshot --------------------------------------------------------
 
@@ -64,13 +47,8 @@ class Monitor:
         addr = address.lower()
         fetched_at = time.time()
 
-        if self.protocol == PROTOCOL_AAVE_V3:
-            eth_usd = self._prices().usd_prices(["ETH"]).get("ETH") or 3400.0
-            position: Position = self._subgraph().query_position(addr, eth_usd)
-            hf = aave_v3_health_factor(position)
-        else:
-            position = self._subgraph().query_position(addr)
-            hf = compound_v3_health_factor(position)
+        position: Position = self._adapter.fetch_position(addr, live=self.live)
+        hf = self._adapter.health_factor(position)
 
         level = classify(hf)
         alert = self.writer.write(position, hf, level)
